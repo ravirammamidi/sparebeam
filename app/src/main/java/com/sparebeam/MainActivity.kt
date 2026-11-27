@@ -41,13 +41,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.viewmodel.compose.viewModel
 import com.sparebeam.server.MediaServerService
 import com.sparebeam.server.PairingAccess
 import com.sparebeam.storage.ImportedMediaStore
 import com.sparebeam.storage.SharedFolders
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 private val Ink = Color(0xFF18352C)
 private val Green = Color(0xFF236B50)
@@ -82,7 +81,7 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun SpareBeamHome() {
+private fun SpareBeamHome(imports: MediaImportViewModel = viewModel()) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     var folders by remember { mutableStateOf(SharedFolders.list(context)) }
@@ -91,8 +90,7 @@ private fun SpareBeamHome() {
     var newFolderName by rememberSaveable { mutableStateOf("") }
     var folderError by remember { mutableStateOf<String?>(null) }
     var pendingImportFolder by rememberSaveable { mutableStateOf<String?>(null) }
-    var copying by remember { mutableStateOf(false) }
-    var copyingTo by remember { mutableStateOf("") }
+    val copyingTo = imports.activeFolder
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
     val running by MediaServerService.running.collectAsState()
@@ -111,16 +109,14 @@ private fun SpareBeamHome() {
     val pickMedia = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(100)) { uris ->
         val target = pendingImportFolder
         pendingImportFolder = null
-        if (!uris.isNullOrEmpty() && target != null) {
-            copying = true
-            copyingTo = target
-            scope.launch {
-                try {
-                    val result = withContext(Dispatchers.IO) { ImportedMediaStore.copyInto(context, target, uris) }
-                    importedFolders = ImportedMediaStore.folders(context)
-                    message("${result.copied} item(s) added to $target${if (result.failed > 0) ". ${result.failed} could not be copied." else "."}")
-                } finally { copying = false }
-            }
+        if (target != null) imports.importMedia(target, uris)
+    }
+    val completion = imports.completion
+    LaunchedEffect(completion) {
+        if (completion != null) {
+            importedFolders = ImportedMediaStore.folders(context)
+            message(completion)
+            imports.dismissCompletion()
         }
     }
     Scaffold(
@@ -181,7 +177,7 @@ private fun SpareBeamHome() {
                     LibraryAction("Link folder", "Share existing files", Glyph.LINK, Modifier.weight(1f)) { addFolder.launch(null) }
                 }
             }
-            if (copying) item {
+            if (copyingTo != null) item {
                 Surface(color = SoftGreen, shape = RoundedCornerShape(16.dp)) {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Text("Adding media to $copyingTo…", style = MaterialTheme.typography.bodyMedium)
@@ -206,7 +202,7 @@ private fun SpareBeamHome() {
             items(importedFolders, key = { "private:${it.name}" }) { folder ->
                 FolderCard(folder.name, "${folder.fileCount} ${if (folder.fileCount == 1) "item" else "items"} · On this phone") {
                     FilledTonalButton(
-                        enabled = !copying,
+                        enabled = copyingTo == null,
                         onClick = { pendingImportFolder = folder.name; pickMedia.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)) },
                         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                         shape = RoundedCornerShape(12.dp)

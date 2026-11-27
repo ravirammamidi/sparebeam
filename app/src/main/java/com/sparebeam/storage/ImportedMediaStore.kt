@@ -36,14 +36,16 @@ object ImportedMediaStore {
         sources.forEach { uri ->
             runCatching {
                 val name = displayName(context, uri)
-                val destination = nextAvailableFile(folder, safeFileName(name))
-                val temporary = File.createTempFile("sparebeam-import-", ".tmp", folder)
+                val temporary = File.createTempFile("sparebeam-import-", ".tmp", stagingDirectory(context))
                 try {
                     context.contentResolver.openInputStream(uri).use { input ->
                         requireNotNull(input) { "Cannot read selected media" }
                         temporary.outputStream().buffered().use { output -> input.copyTo(output) }
                     }
-                    check(temporary.renameTo(destination)) { "Could not save copied media" }
+                    synchronized(publishLock) {
+                        val destination = nextAvailableFile(folder, safeFileName(name))
+                        check(temporary.renameTo(destination)) { "Could not save copied media" }
+                    }
                 } finally {
                     temporary.delete()
                 }
@@ -59,7 +61,7 @@ object ImportedMediaStore {
         return runCatching {
             val base = root(context).canonicalFile
             val file = File(base, relativePath).canonicalFile
-            if (file.path.startsWith(base.path + File.separator) && file.isFile) file else null
+            if (file.path.startsWith(base.path + File.separator) && isPublishedFile(file)) file else null
         }.getOrNull()
     }
 
@@ -70,7 +72,7 @@ object ImportedMediaStore {
             if (depth > 12 || result.size >= 2000) return
             directory.listFiles().orEmpty().sortedBy { it.name.lowercase(Locale.ROOT) }.forEach { child ->
                 if (child.isDirectory) visit(child, depth + 1)
-                else if (child.isFile && !child.name.startsWith("sparebeam-import-")) result += child to child.relativeTo(base).invariantSeparatorsPath
+                else if (isPublishedFile(child)) result += child to child.relativeTo(base).invariantSeparatorsPath
                 if (result.size >= 2000) return
             }
         }
@@ -78,7 +80,24 @@ object ImportedMediaStore {
         return result
     }
 
-    private fun countFiles(folder: File): Int = folder.walkTopDown().count { it.isFile }
+    // Older releases staged copies in the library using File.createTempFile's numeric suffix.
+    private val legacyTemporaryName = Regex("""sparebeam-import--?[0-9]+\.tmp""")
+    private val publishLock = Any()
+    private var staging: File? = null
+
+    // A sibling of the library shares its filesystem, so publishing is one atomic rename.
+    @Synchronized
+    private fun stagingDirectory(context: Context): File {
+        staging?.let { return it }
+        val dir = File(context.filesDir, "SpareBeam-imports")
+        check(dir.isDirectory || dir.mkdir()) { "Could not create import staging directory" }
+        // This process has not started any copies yet. Only abandoned staging files can be here.
+        dir.listFiles()?.filter { it.isFile && legacyTemporaryName.matches(it.name) }?.forEach { it.delete() }
+        staging = dir
+        return dir
+    }
+    private fun isPublishedFile(file: File) = file.isFile && !legacyTemporaryName.matches(file.name)
+    private fun countFiles(folder: File): Int = folder.walkTopDown().count(::isPublishedFile)
     private fun displayName(context: Context, uri: Uri): String {
         val fromProvider = runCatching {
             context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
@@ -95,7 +114,8 @@ object ImportedMediaStore {
 
     private fun nextAvailableFile(folder: File, name: String): File {
         val original = File(folder, name)
-        if (!original.exists()) return original
+        // Keep the names used by interrupted imports on older releases reserved.
+        if (!original.exists() && !legacyTemporaryName.matches(name)) return original
         val extension = name.lastIndexOf('.').takeIf { it > 0 }?.let { name.substring(it) }.orEmpty()
         val stem = name.removeSuffix(extension)
         var index = 2

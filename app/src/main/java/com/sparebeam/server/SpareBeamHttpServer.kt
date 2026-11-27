@@ -79,13 +79,13 @@ class SpareBeamHttpServer(private val context: Context, wifiAddress: String) : N
         }
         if (path.startsWith("/media/")) {
             val parts = path.removePrefix("/media/").split('/', limit = 2)
-            val index = parts.firstOrNull()?.toIntOrNull() ?: return secure(newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Not found"))
-            val root = SharedFolders.list(context).getOrNull(index) ?: return secure(newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Not found"))
+            val root = SharedFolders.findByLinkId(context, parts.first())
+                ?: return error(Response.Status.NOT_FOUND, "Not found")
             val target = parts.getOrNull(1).orEmpty()
             val uri = resolve(root, target) ?: return secure(newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Not found"))
             val mime = context.contentResolver.getType(uri) ?: "application/octet-stream"
             val length = runCatching { context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L }.getOrDefault(-1L)
-            val range = session.headers["range"]?.let { RangeRequest.parse(it, length) }
+            val range = RangeRequest.forRepresentation(session.headers["range"], length)
             if (range is RangeRequest.Invalid) return secure(newFixedLengthResponse(Response.Status.RANGE_NOT_SATISFIABLE, "text/plain", "Invalid range").also { if (length >= 0) it.addHeader("Content-Range", "bytes */$length") })
             val start = (range as? RangeRequest.Valid)?.start ?: 0L
             val count = (range as? RangeRequest.Valid)?.length ?: length
@@ -100,7 +100,7 @@ class SpareBeamHttpServer(private val context: Context, wifiAddress: String) : N
                 }
                 else -> newChunkedResponse(status, mime, input)
             }
-            response.addHeader("Accept-Ranges", "bytes")
+            if (length >= 0) response.addHeader("Accept-Ranges", "bytes")
             if (range is RangeRequest.Valid && length >= 0) response.addHeader("Content-Range", "bytes ${range.start}-${range.end}/$length")
             return secure(mediaDisposition(response, mime, target.substringAfterLast('/')))
         }
@@ -160,10 +160,10 @@ class SpareBeamHttpServer(private val context: Context, wifiAddress: String) : N
     }
     private fun listing(): String {
         val result = JSONArray()
-        SharedFolders.list(context).forEachIndexed { index, root ->
+        SharedFolders.list(context).forEach { root ->
             runCatching {
                 val parent = DocumentsContract.buildDocumentUriUsingTree(root, DocumentsContract.getTreeDocumentId(root))
-                walk(root, parent, "", index, result, 0)
+                walk(root, parent, "", SharedFolders.linkId(root), result, 0)
             }
         }
         ImportedMediaStore.files(context).forEach { (file, relative) ->
@@ -177,7 +177,7 @@ class SpareBeamHttpServer(private val context: Context, wifiAddress: String) : N
     private fun streamFile(file: File, session: IHTTPSession): Response {
         val length = file.length()
         val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension.lowercase()) ?: "application/octet-stream"
-        val range = session.headers["range"]?.let { RangeRequest.parse(it, length) }
+        val range = RangeRequest.forRepresentation(session.headers["range"], length)
         if (range is RangeRequest.Invalid) return secure(newFixedLengthResponse(Response.Status.RANGE_NOT_SATISFIABLE, "text/plain", "Invalid range").also { it.addHeader("Content-Range", "bytes */$length") })
         val start = (range as? RangeRequest.Valid)?.start ?: 0L
         val count = (range as? RangeRequest.Valid)?.length ?: length
@@ -189,7 +189,7 @@ class SpareBeamHttpServer(private val context: Context, wifiAddress: String) : N
         if (range is RangeRequest.Valid) response.addHeader("Content-Range", "bytes ${range.start}-${range.end}/$length")
         return secure(mediaDisposition(response, mime, file.name))
     }
-    private fun walk(root: Uri, parent: Uri, relative: String, index: Int, out: JSONArray, depth: Int) {
+    private fun walk(root: Uri, parent: Uri, relative: String, linkId: String, out: JSONArray, depth: Int) {
         if (depth > 12 || out.length() >= 2000) return
         runCatching {
             val children = DocumentsContract.buildChildDocumentsUriUsingTree(root, DocumentsContract.getDocumentId(parent))
@@ -200,19 +200,19 @@ class SpareBeamHttpServer(private val context: Context, wifiAddress: String) : N
                     val childPath = listOf(relative, name).filter { it.isNotBlank() }.joinToString("/")
                     if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
                         val child = DocumentsContract.buildDocumentUriUsingTree(root, c.getString(0))
-                        walk(root, child, childPath, index, out, depth + 1)
+                        walk(root, child, childPath, linkId, out, depth + 1)
                     }
-                    else out.put(JSONObject().put("name", name).put("type", mime).put("url", "/media/$index/${childPath.split('/').joinToString("/") { URLEncoder.encode(it, "UTF-8").replace("+", "%20") }}"))
+                    else out.put(JSONObject().put("name", name).put("type", mime).put("url", "/media/$linkId/${childPath.split('/').joinToString("/") { URLEncoder.encode(it, "UTF-8").replace("+", "%20") }}"))
                 }
             }
         }
     }
     private fun resolve(root: Uri, relative: String): Uri? {
-        if (relative.contains("..") || relative.startsWith('/')) return null
+        val segments = linkedPathSegments(relative) ?: return null
         return runCatching {
             val rootId = DocumentsContract.getTreeDocumentId(root)
             var current = DocumentsContract.buildDocumentUriUsingTree(root, rootId)
-            for (part in relative.split('/').filter { it.isNotBlank() }) {
+            for (part in segments) {
                 val children = DocumentsContract.buildChildDocumentsUriUsingTree(root, DocumentsContract.getDocumentId(current))
                 val cursor = context.contentResolver.query(children, arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME), null, null, null) ?: return null
                 current = cursor.use { c ->
@@ -229,3 +229,6 @@ class SpareBeamHttpServer(private val context: Context, wifiAddress: String) : N
         override fun read(b: ByteArray, off: Int, len: Int): Int { if (remaining <= 0) return -1; val n = super.read(b, off, minOf(len.toLong(), remaining).toInt()); if (n > 0) remaining -= n; return n }
     }
 }
+
+internal fun linkedPathSegments(relative: String): List<String>? =
+    relative.split('/').takeIf { parts -> parts.all { it.isNotEmpty() && it != "." && it != ".." } }

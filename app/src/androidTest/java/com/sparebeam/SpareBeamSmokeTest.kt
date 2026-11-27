@@ -11,6 +11,11 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.sparebeam.storage.ImportedMediaStore
+import com.sparebeam.storage.SharedFolders
+import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import com.sparebeam.server.MediaServerService
 import java.net.Socket
 import java.net.URI
@@ -78,5 +83,60 @@ class SpareBeamSmokeTest {
         assertNotNull(copied)
         assertEquals(source.readBytes().toList(), copied!!.readBytes().toList())
         assertNull(ImportedMediaStore.fileForRequest(context, "$folder/../../shared/secret.jpg"))
+    }
+
+    @Test
+    fun concurrentImportsKeepBothFilesAndListPrefixedMedia() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val testId = UUID.randomUUID().toString()
+        val folder = "parallel-$testId"
+        assertEquals(folder, ImportedMediaStore.createFolder(context, folder))
+        val sourceRoot = File(context.cacheDir, "source-$testId")
+        val sources = listOf("first", "second").map { contents ->
+            File(File(sourceRoot, contents).apply { mkdirs() }, "sparebeam-import-trip.jpg").apply { writeText(contents) }
+        }
+        val destination = File(ImportedMediaStore.root(context), folder)
+        val pool = Executors.newFixedThreadPool(2)
+        try {
+            val go = CountDownLatch(1)
+            val copies = sources.map { source ->
+                pool.submit<Int> {
+                    go.await()
+                    ImportedMediaStore.copyInto(context, folder, listOf(Uri.fromFile(source))).copied
+                }
+            }
+            go.countDown()
+            copies.forEach { assertEquals(1, it.get(10, TimeUnit.SECONDS).toInt()) }
+            // Match a leftover file from an interrupted import on an older app version.
+            val unfinished = File(destination, "sparebeam-import-123.tmp").apply { writeText("incomplete") }
+            assertNull(ImportedMediaStore.fileForRequest(context, "$folder/${unfinished.name}"))
+            val published = ImportedMediaStore.files(context).filter { it.first.parentFile == destination }
+            assertEquals(setOf("sparebeam-import-trip.jpg", "sparebeam-import-trip (2).jpg"), published.map { it.first.name }.toSet())
+            assertEquals(setOf("first", "second"), published.map { it.first.readText() }.toSet())
+            assertEquals(2, ImportedMediaStore.folders(context).single { it.name == folder }.fileCount)
+        } finally {
+            pool.shutdownNow()
+            sourceRoot.deleteRecursively()
+            destination.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun linkedFolderIdentitySurvivesReorderingAndExpiresWhenUnlinked() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val testId = UUID.randomUUID().toString()
+        val root = Uri.parse("content://sparebeam.fixture/tree/b-$testId")
+        val preceding = Uri.parse("content://sparebeam.fixture/tree/a-$testId")
+        try {
+            SharedFolders.add(context, root)
+            val originalId = SharedFolders.linkId(root)
+            SharedFolders.add(context, preceding)
+            assertEquals(root, SharedFolders.findByLinkId(context, originalId))
+            SharedFolders.remove(context, root)
+            assertNull(SharedFolders.findByLinkId(context, originalId))
+        } finally {
+            SharedFolders.remove(context, root)
+            SharedFolders.remove(context, preceding)
+        }
     }
 }
