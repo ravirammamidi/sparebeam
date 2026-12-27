@@ -1,0 +1,62 @@
+name: Publish Android preview
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/publish-preview.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: sparebeam-preview-release
+  cancel-in-progress: false
+jobs:
+  build-and-publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Build and test the preview
+        run: gradle assembleDebug assembleDebugAndroidTest testDebugUnitTest
+      - name: Verify signed APK and prepare assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          cp app/build/outputs/apk/debug/app-debug.apk release-assets/SpareBeam-0.1.0-preview.apk
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs release-assets/SpareBeam-0.1.0-preview.apk
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging release-assets/SpareBeam-0.1.0-preview.apk
+          (cd release-assets && sha256sum SpareBeam-0.1.0-preview.apk > SHA256SUMS.txt)
+      - name: Publish GitHub pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > release-notes.md <<'NOTES'
+          Experimental Android preview (0.1.0). Requires Android 8.0 or newer. Download the APK below; it is a debug-signed build for testing, not a Play Store release.
+
+          - Share selected folders and stream media from another device on the same trusted Wi-Fi.
+          - Unit tests pass and Android instrumentation tests compile; real-phone installation and cross-device playback have not been verified.
+          - Use only trusted Wi-Fi; the local server uses HTTP.
+          - Future builds may use a different signing key. If an upgrade is rejected, back up any imported media before uninstalling; uninstalling deletes copies in app storage.
+          - SHA256SUMS.txt lets you verify the APK downloaded from this release.
+
+          Download from GitHub only. Verify the app permission prompt and disable installation from unknown sources again after installing if you enabled it.
+          NOTES
+          gh release create v0.1.0-preview release-assets/SpareBeam-0.1.0-preview.apk release-assets/SHA256SUMS.txt --target "$GITHUB_SHA" --title "SpareBeam 0.1.0 preview" --prerelease --latest=false --notes-file release-notes.md
