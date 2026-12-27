@@ -9,9 +9,13 @@
 - Browse the shared and imported media from another device's browser. Pair the browser with the six-digit code shown on the host phone.
 - Stream media over your local Wi-Fi, including byte-range requests used for video seeking.
 
-## Install from source
+## Download Android preview
 
-There is no prebuilt APK release yet. Build and install the debug app from this repository.
+[Download SpareBeam 0.1.0 preview APK](https://github.com/ravirammamidi/sparebeam/releases/download/v0.1.0-preview/SpareBeam-0.1.0-preview.apk) (Android 8.0+, debug-signed).
+
+See the [release notes and SHA-256 checksum](https://github.com/ravirammamidi/sparebeam/releases/tag/v0.1.0-preview). Unit tests pass; Android instrumentation tests compile, but physical-device installation and playback have not yet been verified. Use only trusted Wi-Fi. Back up imported copies before uninstalling if a future build has a different signing key.
+
+## Install from source
 
 ### Requirements
 
